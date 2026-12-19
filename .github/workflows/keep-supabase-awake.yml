@@ -1,13 +1,18 @@
-# Keeps the live-sharing backend from going to sleep.
+# Keeps the live-sharing backend reachable.
 #
-# Supabase pauses a free project after about a week of no traffic, and a paused
-# project loses its DNS record — so the first anyone hears of it is every share
-# link saying "Can't reach the game", which reads as the whole app being broken.
-# That is exactly what happened in November 2026. One read a day is enough to
-# keep the project counted as active.
+# Supabase pauses a free project after a quiet stretch, and a paused project
+# loses its DNS record — so the first anyone hears of it is every share link
+# saying "Can't reach the game", or the host's own card saying it can't reach
+# the server. That has now happened twice: November and December 2026.
 #
-# This runs on GitHub's machines rather than a laptop on purpose: the game can
-# go months between sessions, and a cron job on a closed laptop keeps nothing
+# The first version of this file only read a row each day, on the theory that
+# traffic would stop the pause. It didn't. Fourteen consecutive daily reads
+# returned 200 and the project paused anyway the next day. So this no longer
+# tries to *prevent* the pause — it detects one and undoes it, which is the only
+# move that has actually been shown to work.
+#
+# It runs on GitHub's machines rather than a laptop on purpose: the game can go
+# months between sessions, and a cron job on a closed laptop keeps nothing
 # awake.
 
 name: Keep Supabase awake
@@ -16,8 +21,7 @@ on:
   schedule:
     # 07:12 UTC daily. Not on the hour: GitHub queues the whole world's
     # on-the-hour jobs at once, and a crowded minute is the one that gets
-    # dropped. Daily rather than weekly so a single skipped run is harmless —
-    # the project only pauses after ~7 quiet days.
+    # dropped.
     - cron: '12 7 * * *'
   workflow_dispatch:        # so it can be run by hand from the Actions tab
 
@@ -25,26 +29,31 @@ on:
 permissions:
   contents: write
 
+env:
+  # The project's *publishable* key. It is already public — it ships in the page
+  # at matthewnhorowitz-bot.github.io/frequent-flyer/ — so it is no more exposed
+  # here. The secret / service_role key must never appear in this file.
+  SYNC_URL: https://mfjibppjqcodmrshfjbt.supabase.co
+  SYNC_KEY: sb_publishable_BJ02mjBe1S6_56ZioeEC5g_RlDi7SFu
+  PROJECT_REF: mfjibppjqcodmrshfjbt
+
 jobs:
   ping:
     runs-on: ubuntu-latest
     steps:
       - name: Read one row from the games table
-        env:
-          # The project's *publishable* key. It is already public — it ships in
-          # the page at matthewnhorowitz-bot.github.io/frequent-flyer/ — so it
-          # is no more exposed here. The secret / service_role key must never
-          # appear in this file.
-          SYNC_URL: https://mfjibppjqcodmrshfjbt.supabase.co
-          SYNC_KEY: sb_publishable_BJ02mjBe1S6_56ZioeEC5g_RlDi7SFu
+        id: ping
+        # A failure here is not the job failing — it is the signal the next step
+        # exists to act on. Without this the job would abort and the restore
+        # would never run, which is exactly how the December outage went
+        # unattended for twelve days.
+        continue-on-error: true
         run: |
           set -euo pipefail
-
-          # A paused project can take a few minutes to answer while it wakes,
-          # and it climbs back through Cloudflare 521s and a PostgREST 404
-          # ("schema cache") on the way, so give it several tries before
-          # calling it a failure.
-          for attempt in 1 2 3 4 5 6; do
+          # Three quick tries only. A genuinely paused project will not come
+          # back no matter how long this waits, and the restore step below is
+          # what fixes that; these retries are just for a blip.
+          for attempt in 1 2 3; do
             http=$(curl -sS -m 30 -o /tmp/body.txt -w '%{http_code}' \
               -H "apikey: $SYNC_KEY" \
               -H "Authorization: Bearer $SYNC_KEY" \
@@ -56,20 +65,71 @@ jobs:
             fi
 
             echo "attempt $attempt: HTTP $http $(head -c 200 /tmp/body.txt || true)"
-            if [ "$attempt" -lt 6 ]; then sleep 60; fi
+            if [ "$attempt" -lt 3 ]; then sleep 20; fi
           done
 
-          echo "::error::Supabase did not answer 200 after 6 attempts over ~5 minutes."
-          echo "If this keeps failing the project may be paused or deleted — check"
-          echo "https://supabase.com/dashboard/project/mfjibppjqcodmrshfjbt"
+          echo "Project is not answering — handing over to the restore step."
+          exit 1
+
+      - name: Restore the project if it has paused
+        id: restore
+        if: steps.ping.outcome == 'failure'
+        env:
+          # A Supabase personal access token, stored as a repository secret.
+          # This one IS a credential: it can act on the account, so it must stay
+          # a secret and must never be echoed.
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${SUPABASE_ACCESS_TOKEN:-}" ]; then
+            echo "::error::The project looks paused, but no SUPABASE_ACCESS_TOKEN secret is set,"
+            echo "so it cannot be restored automatically. Add one at"
+            echo "https://supabase.com/dashboard/account/tokens and save it under"
+            echo "Settings -> Secrets and variables -> Actions, or resume the project by hand at"
+            echo "https://supabase.com/dashboard/project/$PROJECT_REF"
+            exit 1
+          fi
+
+          echo "Asking Supabase to restore $PROJECT_REF…"
+          code=$(curl -sS -m 60 -o /tmp/restore.txt -w '%{http_code}' -X POST \
+            -H "Authorization: Bearer $SUPABASE_ACCESS_TOKEN" \
+            -H "Content-Type: application/json" \
+            "https://api.supabase.com/v1/projects/$PROJECT_REF/restore" || echo 000)
+
+          # A project that is already active answers with a refusal rather than
+          # a success, which is a fine outcome: the verify loop below decides.
+          echo "restore call: HTTP $code $(head -c 300 /tmp/restore.txt || true)"
+
+          # Coming back takes minutes, and climbs through Cloudflare 521s and a
+          # PostgREST 404 ("schema cache") on the way. Give it a quarter of an
+          # hour before giving up.
+          for attempt in $(seq 1 30); do
+            http=$(curl -sS -m 30 -o /dev/null -w '%{http_code}' \
+              -H "apikey: $SYNC_KEY" \
+              -H "Authorization: Bearer $SYNC_KEY" \
+              "$SYNC_URL/rest/v1/games?select=code&limit=1" || echo 000)
+
+            if [ "$http" = "200" ]; then
+              echo "::notice::Project restored — answering 200 after $((attempt * 30))s."
+              exit 0
+            fi
+
+            echo "waiting for the project to come back: HTTP $http"
+            sleep 30
+          done
+
+          echo "::error::Still not answering 15 minutes after the restore call."
+          echo "Check https://supabase.com/dashboard/project/$PROJECT_REF"
           exit 1
 
       - name: Keep the schedule itself alive
-        # GitHub disables a repository's scheduled workflows after 60 days with
-        # no activity, which would quietly undo the whole point of this file.
-        # A push counts as activity, so park a timestamp on a branch of its own.
-        # It is amended and force-pushed rather than appended, so the branch
-        # stays one commit forever and main's history is untouched.
+        # `always()` on purpose. GitHub disables a repository's scheduled
+        # workflows after 60 days with no activity, and a push counts as
+        # activity — so this has to run even on the days the backend is down,
+        # or an outage quietly takes the watchdog down with it. That is the bug
+        # that let December run for twelve days unnoticed.
+        if: always()
         run: |
           set -euo pipefail
           # No actions/checkout above: nothing here needs the repo's contents,
@@ -82,12 +142,28 @@ jobs:
           git config user.email 'github-actions[bot]@users.noreply.github.com'
 
           date -u '+%Y-%m-%dT%H:%M:%SZ' > last-ping.txt
+          echo "ping: ${{ steps.ping.outcome }}  restore: ${{ steps.restore.outcome || 'not needed' }}" >> last-ping.txt
           echo 'Written by .github/workflows/keep-supabase-awake.yml on main.' >> last-ping.txt
           echo 'Its only job is to give the repo recent activity, so GitHub does' >> last-ping.txt
           echo 'not disable that scheduled workflow after 60 quiet days.' >> last-ping.txt
           git add last-ping.txt
-          git commit -q -m "Supabase pinged $(date -u '+%Y-%m-%d')"
+          git commit -q -m "Supabase checked $(date -u '+%Y-%m-%d')"
           git push -q --force \
             "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" \
             keepalive
           echo "::notice::keepalive branch refreshed."
+
+      - name: Report the real outcome
+        # The ping step swallows its own failure so the restore can run, so
+        # something has to decide whether the day was actually fine. Without
+        # this the job would go green while the backend was down.
+        if: always()
+        run: |
+          if [ "${{ steps.ping.outcome }}" = "success" ]; then
+            echo "Backend was already awake."
+          elif [ "${{ steps.restore.outcome }}" = "success" ]; then
+            echo "::warning::Backend had paused and was restored automatically."
+          else
+            echo "::error::Backend is down and could not be restored."
+            exit 1
+          fi
